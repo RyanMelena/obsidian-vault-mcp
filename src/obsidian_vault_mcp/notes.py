@@ -19,13 +19,180 @@ FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?", re.DOTALL)
 _SLUG_STRIP = re.compile(r"[^\w\s-]", re.UNICODE)
 _SLUG_SPACE = re.compile(r"[\s_-]+")
 
+# The vault's Obsidian Linter writes `updated` (and `created`) as
+# `YYYY-MM-DD HH:mm:ss[Z]` in UTC. Match it exactly, or every note the server
+# touches carries a second timestamp style and the Linter rewrites it on the
+# next human edit.
+TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%SZ"
+
+_TIMESTAMP_TAG = "tag:yaml.org,2002:timestamp"
+
 
 class NoteError(ValueError):
     """Raised for any caller-supplied input we refuse."""
 
 
-def utcnow() -> str:
-    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+class Timestamp(str):
+    """A YAML timestamp kept as the exact text it was written as.
+
+    PyYAML's safe loader turns `2026-09-01 12:00:00Z` into a datetime, and the
+    dumper writes that back as `2026-09-01 12:00:00+00:00`: a rewrite of every
+    timestamp in every note the server updates. Keeping the text verbatim, and
+    emitting it unquoted, leaves timestamps byte-for-byte as they were.
+    """
+
+
+def utcnow() -> Timestamp:
+    return Timestamp(datetime.now(UTC).strftime(TIMESTAMP_FORMAT))
+
+
+class _Loader(yaml.SafeLoader):
+    pass
+
+
+_Loader.add_constructor(
+    _TIMESTAMP_TAG, lambda loader, node: Timestamp(loader.construct_scalar(node))
+)
+
+
+class _Dumper(yaml.SafeDumper):
+    """Write frontmatter the way Obsidian's Properties editor does.
+
+    Block lists are indented under their key (`tags:\\n  - x`, not `tags:\\n- x`),
+    empty values stay empty (`aliases:`, not `aliases: null`), timestamps are
+    unquoted, and a value that needs quoting gets double quotes, as the Linter's
+    escape-yaml-special-characters rule writes it.
+    """
+
+    def increase_indent(self, flow: bool = False, indentless: bool = False) -> None:
+        return super().increase_indent(flow, False)
+
+    def choose_scalar_style(self) -> str | None:
+        style = super().choose_scalar_style()
+        return '"' if style == "'" else style
+
+
+def _represent_str(dumper: _Dumper, data: str) -> yaml.ScalarNode:
+    # A string that YAML would read back as a timestamp is written unquoted
+    # with the timestamp tag, as Obsidian writes dates; any other string keeps
+    # PyYAML's quoting rules, which is what makes injection via a title inert.
+    if dumper.resolve(yaml.ScalarNode, data, (True, False)) == _TIMESTAMP_TAG:
+        return dumper.represent_scalar(_TIMESTAMP_TAG, data)
+    return dumper.represent_str(data)
+
+
+_Dumper.add_representer(str, _represent_str)
+_Dumper.add_representer(Timestamp, _represent_str)
+_Dumper.add_representer(
+    type(None), lambda dumper, _: dumper.represent_scalar("tag:yaml.org,2002:null", "")
+)
+
+
+def dump_frontmatter(frontmatter: dict[str, Any]) -> str:
+    return yaml.dump(
+        frontmatter,
+        Dumper=_Dumper,
+        sort_keys=False,
+        allow_unicode=True,
+        default_flow_style=False,
+        width=2**31 - 1,  # never fold a long title or description across lines
+    )
+
+
+def normalize_newlines(text: str) -> str:
+    """The vault is LF everywhere (`* text=auto eol=lf`); so is everything we write."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+# ---- tables -----------------------------------------------------------------
+#
+# Obsidian's Live Preview table editor rewrites a whole table, padded, the
+# moment a cell is touched. Writing tables already padded the same way means a
+# human opening or clicking into a note the server wrote causes no git change.
+
+_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+_TABLE_SEP_RE = re.compile(r"^\|(\s*:?-+:?\s*\|)+\s*$")
+_TABLE_MIN_WIDTH = 3
+
+
+def _js_len(text: str) -> int:
+    """String length as Obsidian (JavaScript) counts it: UTF-16 code units."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _split_row(line: str) -> list[str]:
+    s = line.strip()[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    cells, cur, i = [], "", 0
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s):
+            cur += s[i : i + 2]
+            i += 2
+            continue
+        if s[i] == "|":
+            cells.append(cur.strip())
+            cur = ""
+        else:
+            cur += s[i]
+        i += 1
+    cells.append(cur.strip())
+    return cells
+
+
+def _format_table(lines: list[str]) -> list[str]:
+    rows = [_split_row(line) for line in lines]
+    ncol = len(rows[0])
+    if any(len(r) != ncol for r in rows):
+        return lines  # ragged: leave it exactly as written rather than guess
+    header, sep, body = rows[0], rows[1], rows[2:]
+    widths = [
+        max([_TABLE_MIN_WIDTH] + [_js_len(r[c]) for r in [header, *body]]) for c in range(ncol)
+    ]
+
+    def sep_cell(spec: str, width: int) -> str:
+        left, right = spec.startswith(":"), spec.endswith(":")
+        return (":" if left else "") + "-" * (width - left - right) + (":" if right else "")
+
+    out = []
+    for idx, row in enumerate([header, sep, *body]):
+        if idx == 1:
+            cells = [sep_cell(row[c], widths[c]) for c in range(ncol)]
+        else:
+            cells = [row[c] + " " * (widths[c] - _js_len(row[c])) for c in range(ncol)]
+        out.append("| " + " | ".join(cells) + " |")
+    return out
+
+
+def format_tables(text: str) -> str:
+    """Pad every markdown table outside code fences to Obsidian's layout."""
+    lines = text.split("\n")
+    out: list[str] = []
+    in_fence = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if _FENCE_RE.match(line):
+            in_fence = not in_fence
+        if (
+            not in_fence
+            and line.startswith("|")
+            and i + 1 < len(lines)
+            and _TABLE_SEP_RE.match(lines[i + 1])
+        ):
+            j = i + 2
+            while j < len(lines) and lines[j].startswith("|"):
+                j += 1
+            out.extend(_format_table(lines[i:j]))
+            i = j
+            continue
+        out.append(line)
+        i += 1
+    return "\n".join(out)
+
+
+def prepare_body(body: str) -> str:
+    return format_tables(normalize_newlines(body))
 
 
 def slugify(title: str, max_len: int = 60) -> str:
@@ -235,27 +402,26 @@ def build_note(
         fm["tags"] = [t.strip().lstrip("#") for t in tags]
     fm.update(_validate_extra(extra, reserved))
 
-    head = yaml.safe_dump(fm, sort_keys=False, allow_unicode=True, default_flow_style=False)
-    return f"---\n{head}---\n\n{body.strip()}\n"
+    return f"---\n{dump_frontmatter(fm)}---\n\n{prepare_body(body).strip()}\n"
 
 
 def split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     match = FRONTMATTER_RE.match(text)
     if not match:
         return {}, text
-    loaded = yaml.safe_load(match.group(1)) or {}
+    loaded = yaml.load(match.group(1), Loader=_Loader) or {}  # a SafeLoader subclass
     if not isinstance(loaded, dict):
         raise NoteError("frontmatter is not a mapping")
     return loaded, text[match.end():]
 
 
 def render(frontmatter: dict[str, Any], body: str) -> str:
+    """Reassemble a note. `body` is used as given, leading blank lines included,
+    so a body from `split_frontmatter` comes back exactly as it was."""
+    body = prepare_body(body)
     if not frontmatter:
         return body
-    head = yaml.safe_dump(
-        frontmatter, sort_keys=False, allow_unicode=True, default_flow_style=False
-    )
-    return f"---\n{head}---\n\n{body.lstrip()}"
+    return f"---\n{dump_frontmatter(frontmatter)}---\n{body}"
 
 
 def unique_path(directory: Path, slug: str, note_id: str) -> Path:
@@ -282,8 +448,9 @@ def atomic_write(dest: Path, content: str, tmp_root: Path) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=tmp_root, suffix=".md")
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
+        # newline="\n": write LF even where the platform default is CRLF.
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(normalize_newlines(content))
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, dest)

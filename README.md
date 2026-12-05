@@ -85,6 +85,19 @@ Every note gets `id` (ULID), `title`, `created`, and `status: active`. Once
 they're there, superseding a note is `update_note(path, frontmatter={"status": "superseded", "superseded_by": "<id>"})`
 and every agent query becomes `--frontmatter -status:superseded`.
 
+Notes are written the way Obsidian and its Linter write them, so a human
+opening or editing a server-written note produces no formatting-only git diff:
+
+- `created` and `updated` are UTC, `YYYY-MM-DD HH:mm:ssZ`, unquoted. This
+  matches the Linter's YAML Timestamp rule (`updated` key,
+  `YYYY-MM-DD HH:mm:ss[Z]`, UTC).
+- Existing frontmatter values, timestamps included, are written back exactly
+  as they were read. Lists are indented under their key, empty values stay
+  empty, and values that need quoting get double quotes.
+- Markdown tables are padded the way Obsidian's table editor pads them.
+- Files are written with LF line endings, matching a vault `.gitattributes` of
+  `* text=auto eol=lf`.
+
 ## Error handling
 
 Expected failures — a bad path, a missing note, an unreachable search backend,

@@ -242,10 +242,12 @@ def build_server(cfg: Config) -> MCPServer:
             meta["updated"] = utcnow()
 
         rel = target.relative_to(cfg.vault_path).as_posix()
+        # A replacement body gets one blank line after the frontmatter; the
+        # existing body is kept exactly as it is, so a frontmatter-only update
+        # changes nothing below the closing `---`.
+        new_body = "\n" + body.lstrip() if body is not None else current_body
         with _actionable("update_note"):
-            atomic_write(
-                target, render(meta, body if body is not None else current_body), cfg.tmp_root
-            )
+            atomic_write(target, render(meta, new_body), cfg.tmp_root)
         await reindex(rel)
         return {"path": rel, "git": await _record([rel], f"update: {rel}")}
 

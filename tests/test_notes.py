@@ -1,19 +1,23 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
 
 from obsidian_vault_mcp.notes import (
     NoteError,
+    Timestamp,
     atomic_write,
     build_note,
+    format_tables,
     render,
     resolve_within,
     slugify,
     split_frontmatter,
     unique_path,
+    utcnow,
 )
 from obsidian_vault_mcp.ulid import ulid
 from obsidian_vault_mcp.webhook import WebhookError, parse_push, verify
@@ -104,6 +108,84 @@ def test_render_preserves_frontmatter() -> None:
     meta, body = split_frontmatter(render({"id": "x", "status": "active"}, "Hello"))
     assert meta == {"id": "x", "status": "active"}
     assert body.strip() == "Hello"
+
+
+# ---- vault conventions: match what Obsidian and its Linter write --------
+
+def test_utcnow_uses_the_linter_timestamp_format() -> None:
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z", utcnow())
+
+
+def test_new_note_timestamps_are_written_unquoted() -> None:
+    text = build_note(note_id="x", title="T", body="B", created=utcnow())
+    line = next(ln for ln in text.splitlines() if ln.startswith("created:"))
+    assert re.fullmatch(r"created: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z", line)
+
+
+def test_existing_frontmatter_roundtrips_byte_for_byte() -> None:
+    original = (
+        "---\n"
+        "aliases: []\n"
+        "tags:\n"
+        "  - fireplace\n"
+        "  - rf\n"
+        "title: RF Bridge\n"
+        "updated: 2026-12-05 18:29:27Z\n"
+        "created: 2025-01-03 02:01:43Z\n"
+        "published: 2026-06-17\n"
+        "summary:\n"
+        "description: " + ("a long line that PyYAML would otherwise fold " * 4).strip() + "\n"
+        "---\n"
+        "\n"
+        "Body.\n"
+    )
+    meta, body = split_frontmatter(original)
+    assert render(meta, body) == original
+
+
+def test_updated_timestamp_replaces_cleanly() -> None:
+    meta, body = split_frontmatter(
+        "---\ntitle: T\nupdated: 2025-07-26 01:58:02Z\ncreated: 2024-10-02 22:56:35Z\n---\n\nB\n"
+    )
+    meta["updated"] = Timestamp("2026-12-05 19:19:53Z")
+    assert render(meta, body) == (
+        "---\ntitle: T\nupdated: 2026-12-05 19:19:53Z\ncreated: 2024-10-02 22:56:35Z\n---\n\nB\n"
+    )
+
+
+def test_tables_are_padded_like_obsidian() -> None:
+    body = (
+        "Intro\n"
+        "\n"
+        "| Part | Price |\n"
+        "|:---|---:|\n"
+        "| Chassis | \\$845.29 |\n"
+        "| PM​1633 | x |\n"
+    )
+    assert format_tables(body) == (
+        "Intro\n"
+        "\n"
+        "| Part    | Price    |\n"
+        "| :------ | -------: |\n"
+        "| Chassis | \\$845.29 |\n"
+        "| PM​1633 | x        |\n"
+    )
+
+
+def test_table_padding_is_idempotent_and_skips_code_and_ragged_tables() -> None:
+    padded = "| A   | B   |\n| --- | --- |\n| 1   | 2   |"
+    assert format_tables(padded) == padded
+    fenced = "```\n| a | b |\n|---|---|\n```"
+    assert format_tables(fenced) == fenced
+    ragged = "| a | b |\n|---|---|\n| 1 |"
+    assert format_tables(ragged) == ragged
+
+
+def test_written_notes_use_lf_line_endings(tmp_path: Path) -> None:
+    text = build_note(note_id="x", title="T", body="line one\r\nline two\r\n", created="c")
+    dest = tmp_path / "n.md"
+    atomic_write(dest, text, tmp_path / ".ai-tmp")
+    assert b"\r" not in dest.read_bytes()
 
 
 # ---- filenames ---------------------------------------------------------
